@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ray
+  labels:
+    name: ray
+    workload-type: ray
+    managed-by: kuberay
+  annotations:
+    description: "Namespace for Ray clusters and jobs on EKS Auto Mode"

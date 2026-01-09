@@ -1,0 +1,400 @@
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: rayjob-portfolio
+  namespace: ray
+spec:
+  entrypoint: python /home/ray/samples/portfolio_simulation.py
+  shutdownAfterJobFinishes: false  # Keep cluster to see logs
+  runtimeEnvYAML: |
+    pip:
+      - numpy==1.24.3
+      - cupy-cuda12x>=12.0.0
+      - torch>=2.0.0
+    env_vars:
+      PYTHONUNBUFFERED: "1"
+      RAY_BACKEND_LOG_LEVEL: "info"
+  rayClusterSpec:
+    rayVersion: '2.46.0'
+    enableInTreeAutoscaling: true
+    headGroupSpec:
+      rayStartParams:
+        dashboard-host: '0.0.0.0'
+        num-cpus: '0'  # Don't schedule workload on head node
+        object-store-memory: '2000000000'
+      template:
+        spec:
+          containers:
+          - name: ray-head
+            image: rayproject/ray:2.46.0-py310  # CPU-only image for head node
+            ports:
+            - containerPort: 6379
+              name: gcs-server
+            - containerPort: 8265
+              name: dashboard
+            - containerPort: 10001
+              name: client
+            resources:
+              requests:
+                cpu: "4"
+                memory: "16Gi"
+            volumeMounts:
+            - mountPath: /home/ray/samples
+              name: code-sample
+          volumes:
+          - name: code-sample
+            configMap:
+              name: ray-portfolio-code
+              items:
+              - key: portfolio_simulation.py
+                path: portfolio_simulation.py
+          nodeSelector:
+            workload-type: ray-head
+            node-type: head
+          tolerations:
+          - key: "ray-head"
+            operator: "Equal"
+            value: "true"
+            effect: "NoSchedule"
+    
+    workerGroupSpecs:
+    - replicas: 0  # Start at 0, autoscaler will provision
+      minReplicas: 0
+      maxReplicas: 10
+      groupName: gpu-workers
+      rayStartParams:
+        num-gpus: "1"
+        object-store-memory: '4000000000'
+      template:
+        spec:
+          containers:
+          - name: ray-worker
+            image: rayproject/ray:2.46.0-py310-gpu
+            resources:
+              requests:
+                cpu: "8"
+                memory: "32Gi"
+              limits:
+                nvidia.com/gpu: "1"
+            env:
+            - name: RAY_BACKEND_LOG_LEVEL
+              value: "info"
+            - name: CUDA_VISIBLE_DEVICES
+              value: "0"
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: "all"
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: "compute,utility"
+          nodeSelector:
+            workload-type: ray-gpu
+            node-type: worker
+          tolerations:
+          - key: "nvidia.com/gpu"
+            operator: "Exists"
+            effect: "NoSchedule"
+          - key: "ray-workload"
+            operator: "Equal"
+            value: "true"
+            effect: "NoSchedule"
+          - key: "karpenter.sh/disruption"
+            operator: "Exists"
+            effect: "NoSchedule"
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ray-portfolio-code
+  namespace: ray
+data:
+  portfolio_simulation.py: |
+    """GPU-Accelerated Monte Carlo Portfolio Risk Simulation with Ray
+    Demonstrates fault-tolerant distributed computing for financial risk analysis
+    Optimized for GPU workloads on EKS with best practices"""
+    
+    import ray
+    import numpy as np
+    import time
+    from typing import List, Dict
+    import logging
+    import os
+    
+    # GPU acceleration imports
+    try:
+        import cupy as cp
+        import torch
+        # Only check GPU availability on worker nodes, not head node
+        GPU_AVAILABLE = False  # Will be set per actor
+        print("GPU libraries loaded successfully")
+    except ImportError as e:
+        print(f"GPU libraries not available: {e}")
+        GPU_AVAILABLE = False
+        cp = np  # Fallback to numpy
+    
+    logging.basicConfig(level=logging.INFO)
+    logger = logging.getLogger(__name__)
+    
+    @ray.remote(num_gpus=0.25, max_restarts=3)
+    class PortfolioSimulator:
+        """GPU-accelerated portfolio simulator using Monte Carlo methods.
+        Each actor handles a subset of simulation paths with GPU acceleration."""
+        
+        def __init__(self, actor_id: int):
+            self.actor_id = actor_id
+            self.simulations_completed = 0
+            self.use_gpu = False
+            
+            # Initialize GPU context if available (only on worker nodes with GPU)
+            try:
+                import cupy as cp
+                import torch
+                if torch.cuda.is_available() and cp.cuda.is_available():
+                    # Set GPU device for this actor
+                    device_id = actor_id % torch.cuda.device_count()
+                    torch.cuda.set_device(device_id)
+                    cp.cuda.Device(device_id).use()
+                    self.device_name = torch.cuda.get_device_name(device_id)
+                    self.use_gpu = True
+                    logger.info(f"PortfolioSimulator {actor_id} initialized with GPU {device_id} ({self.device_name}) on node {ray.get_runtime_context().get_node_id()}")
+                else:
+                    logger.info(f"PortfolioSimulator {actor_id} initialized with CPU on node {ray.get_runtime_context().get_node_id()} (GPU not available)")
+            except Exception as e:
+                logger.info(f"PortfolioSimulator {actor_id} initialized with CPU on node {ray.get_runtime_context().get_node_id()} (GPU error: {e})")
+                self.use_gpu = False
+        
+        def simulate_paths(self, 
+                          num_paths: int,
+                          num_days: int,
+                          initial_portfolio_value: float,
+                          expected_returns: np.ndarray,
+                          volatilities: np.ndarray,
+                          correlations: np.ndarray) -> Dict:
+            """Simulate portfolio value paths using GPU-accelerated geometric Brownian motion."""
+            start_time = time.time()
+            node_id = ray.get_runtime_context().get_node_id()
+            compute_device = "GPU" if self.use_gpu else "CPU"
+            
+            logger.info(f"Actor {self.actor_id} starting {num_paths} paths on {compute_device} (node {node_id})")
+            
+            num_assets = len(expected_returns)
+            dt = 1/252  # Daily time step
+            
+            # Choose computation library based on GPU availability
+            if self.use_gpu:
+                try:
+                    import cupy as cp
+                    xp = cp
+                except ImportError:
+                    xp = np
+                    self.use_gpu = False
+            else:
+                xp = np
+            
+            # Convert inputs to appropriate arrays
+            if self.use_gpu:
+                expected_returns = cp.asarray(expected_returns)
+                volatilities = cp.asarray(volatilities)
+                correlations = cp.asarray(correlations)
+            
+            # Cholesky decomposition for correlated random variables
+            chol_matrix = xp.linalg.cholesky(correlations)
+            
+            # Generate correlated random returns (vectorized for GPU efficiency)
+            portfolio_values = xp.zeros((num_paths, num_days + 1))
+            portfolio_values[:, 0] = initial_portfolio_value
+            
+            # Equal weight portfolio for simplicity
+            weights = xp.ones(num_assets) / num_assets
+            
+            # Vectorized simulation for better GPU utilization
+            for day in range(1, num_days + 1):
+                # Generate correlated random shocks
+                random_shocks = xp.random.randn(num_paths, num_assets)
+                correlated_shocks = random_shocks @ chol_matrix.T
+                
+                # Calculate daily returns for each asset (vectorized)
+                daily_returns = (expected_returns * dt + 
+                               volatilities * xp.sqrt(dt) * correlated_shocks)
+                
+                # Portfolio return is weighted sum
+                portfolio_return = xp.sum(daily_returns * weights, axis=1)
+                
+                # Update portfolio values
+                portfolio_values[:, day] = portfolio_values[:, day - 1] * (1 + portfolio_return)
+                
+                # Reduced sleep for GPU efficiency
+                if day % 100 == 0:
+                    time.sleep(0.05)  # Shorter sleep for GPU workloads
+            
+            self.simulations_completed += num_paths
+            elapsed = time.time() - start_time
+            
+            # Calculate risk metrics
+            final_values = portfolio_values[:, -1]
+            returns = (final_values - initial_portfolio_value) / initial_portfolio_value
+            
+            # Convert back to CPU for final calculations if using GPU
+            if self.use_gpu:
+                try:
+                    import cupy as cp
+                    returns = cp.asnumpy(returns)
+                    final_values = cp.asnumpy(final_values)
+                except ImportError:
+                    pass  # Already on CPU
+            
+            var_95 = float(np.percentile(returns, 5))  # Value at Risk (95%)
+            var_99 = float(np.percentile(returns, 1))  # Value at Risk (99%)
+            cvar_95 = float(np.mean(returns[returns <= var_95]))  # Conditional VaR
+            
+            result = {
+                'actor_id': self.actor_id,
+                'node_id': node_id,
+                'compute_device': compute_device,
+                'device_name': getattr(self, 'device_name', 'CPU'),
+                'num_paths': num_paths,
+                'mean_return': float(np.mean(returns)),
+                'std_return': float(np.std(returns)),
+                'var_95': var_95,
+                'var_99': var_99,
+                'cvar_95': cvar_95,
+                'min_value': float(np.min(final_values)),
+                'max_value': float(np.max(final_values)),
+                'elapsed_time': elapsed,
+                'total_simulations': self.simulations_completed,
+                'gpu_accelerated': self.use_gpu
+            }
+            
+            logger.info(f"Actor {self.actor_id} completed {num_paths} paths in {elapsed:.2f}s on {compute_device}")
+            return result
+    
+    @ray.remote
+    def aggregate_results(results: List[Dict]) -> Dict:
+        """Aggregate results from all simulation actors with GPU/CPU breakdown."""
+        total_paths = sum(r['num_paths'] for r in results)
+        total_time = sum(r['elapsed_time'] for r in results)
+        
+        # Count GPU vs CPU actors
+        gpu_actors = sum(1 for r in results if r.get('gpu_accelerated', False))
+        cpu_actors = len(results) - gpu_actors
+        
+        # Weighted average of metrics
+        weights = np.array([r['num_paths'] for r in results]) / total_paths
+        
+        aggregated = {
+            'total_paths': total_paths,
+            'total_compute_time': total_time,
+            'num_actors': len(results),
+            'gpu_actors': gpu_actors,
+            'cpu_actors': cpu_actors,
+            'mean_return': sum(r['mean_return'] * w for r, w in zip(results, weights)),
+            'std_return': sum(r['std_return'] * w for r, w in zip(results, weights)),
+            'var_95': sum(r['var_95'] * w for r, w in zip(results, weights)),
+            'var_99': sum(r['var_99'] * w for r, w in zip(results, weights)),
+            'cvar_95': sum(r['cvar_95'] * w for r, w in zip(results, weights)),
+            'actors_used': [r['actor_id'] for r in results],
+            'nodes_used': list(set(r['node_id'] for r in results)),
+            'compute_devices': [r.get('compute_device', 'CPU') for r in results],
+            'device_names': [r.get('device_name', 'CPU') for r in results]
+        }
+        
+        return aggregated
+    
+    def run_portfolio_risk_analysis(
+        total_simulations: int = 100000,
+        num_actors: int = 20,
+        num_days: int = 252,  # 1 year
+        initial_value: float = 10_000_000  # $10M portfolio
+    ):
+        """Main function to run distributed GPU-accelerated portfolio risk analysis."""
+        logger.info("="*80)
+        logger.info("GPU-ACCELERATED PORTFOLIO RISK ANALYSIS - Monte Carlo Simulation")
+        logger.info(f"Total Simulations: {total_simulations:,}")
+        logger.info(f"Number of Actors: {num_actors}")
+        logger.info(f"Simulation Period: {num_days} days")
+        logger.info(f"Initial Portfolio Value: ${initial_value:,.0f}")
+        logger.info(f"GPU Acceleration: {'Available' if GPU_AVAILABLE else 'Not Available'}")
+        logger.info("="*80)
+        
+        # Portfolio configuration (5 assets)
+        expected_returns = np.array([0.08, 0.10, 0.12, 0.06, 0.09])  # Annual returns
+        volatilities = np.array([0.15, 0.20, 0.25, 0.10, 0.18])  # Annual volatility
+        
+        # Correlation matrix
+        correlations = np.array([
+            [1.00, 0.60, 0.50, 0.30, 0.40],
+            [0.60, 1.00, 0.70, 0.25, 0.50],
+            [0.50, 0.70, 1.00, 0.20, 0.55],
+            [0.30, 0.25, 0.20, 1.00, 0.35],
+            [0.40, 0.50, 0.55, 0.35, 1.00]
+        ])
+        
+        start_time = time.time()
+        
+        # Create actor pool
+        logger.info(f"Creating {num_actors} portfolio simulator actors...")
+        actors = [PortfolioSimulator.remote(i) for i in range(num_actors)]
+        
+        # Distribute work across actors
+        paths_per_actor = total_simulations // num_actors
+        logger.info(f"Distributing {paths_per_actor:,} paths per actor...")
+        
+        futures = [
+            actor.simulate_paths.remote(
+                num_paths=paths_per_actor,
+                num_days=num_days,
+                initial_portfolio_value=initial_value,
+                expected_returns=expected_returns,
+                volatilities=volatilities,
+                correlations=correlations
+            )
+            for actor in actors
+        ]
+        
+        # Wait for all simulations to complete
+        logger.info("Simulations running... (This is when you can trigger spot interruption)")
+        results = ray.get(futures)
+        
+        # Aggregate results
+        logger.info("Aggregating results...")
+        final_results = ray.get(aggregate_results.remote(results))
+        
+        elapsed_time = time.time() - start_time
+        
+        # Print results with GPU information
+        logger.info("="*80)
+        logger.info("SIMULATION RESULTS")
+        logger.info("="*80)
+        logger.info(f"Total Paths Simulated: {final_results['total_paths']:,}")
+        logger.info(f"Wall Clock Time: {elapsed_time:.2f} seconds")
+        logger.info(f"Total Compute Time: {final_results['total_compute_time']:.2f} seconds")
+        logger.info(f"Speedup: {final_results['total_compute_time']/elapsed_time:.2f}x")
+        logger.info(f"Actors Used: {final_results['num_actors']}")
+        logger.info(f"Unique Nodes: {len(final_results['nodes_used'])}")
+        logger.info(f"GPU Accelerated Actors: {final_results.get('gpu_actors', 0)}")
+        logger.info(f"CPU Actors: {final_results.get('cpu_actors', 0)}")
+        logger.info("")
+        logger.info("RISK METRICS:")
+        logger.info(f"  Expected Return: {final_results['mean_return']*100:.2f}%")
+        logger.info(f"  Volatility: {final_results['std_return']*100:.2f}%")
+        logger.info(f"  Value at Risk (95%): {final_results['var_95']*100:.2f}%")
+        logger.info(f"  Value at Risk (99%): {final_results['var_99']*100:.2f}%")
+        logger.info(f"  Conditional VaR (95%): {final_results['cvar_95']*100:.2f}%")
+        logger.info("="*80)
+        
+        return final_results
+    
+    if __name__ == "__main__":
+        # Initialize Ray
+        ray.init(address="auto")
+        logger.info(f"Ray cluster resources: {ray.cluster_resources()}")
+        
+        # Run the simulation
+        results = run_portfolio_risk_analysis(
+            total_simulations=100000,
+            num_actors=20,
+            num_days=252,
+            initial_value=10_000_000
+        )
+        
+        logger.info("Simulation complete!")
+        ray.shutdown()

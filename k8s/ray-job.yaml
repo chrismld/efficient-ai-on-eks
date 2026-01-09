@@ -1,0 +1,242 @@
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: rayjob-sample
+  namespace: ray
+spec:
+  entrypoint: python /home/ray/samples/sample_code.py
+  shutdownAfterJobFinishes: false  # Keep cluster to see logs
+  runtimeEnvYAML: |
+    pip:
+      - numpy==1.24.3
+      - cupy-cuda12x>=12.0.0
+    env_vars:
+      PYTHONUNBUFFERED: "1"
+      RAY_BACKEND_LOG_LEVEL: "info"
+  rayClusterSpec:
+    rayVersion: '2.46.0'
+    enableInTreeAutoscaling: true
+    headGroupSpec:
+      rayStartParams:
+        dashboard-host: '0.0.0.0'
+        num-cpus: '0'  # Don't schedule workload on head node
+        object-store-memory: '2000000000'
+      template:
+        spec:
+          containers:
+          - name: ray-head
+            image: rayproject/ray:2.46.0-py310  # CPU-only image for head node
+            ports:
+            - containerPort: 6379
+              name: gcs-server
+            - containerPort: 8265
+              name: dashboard
+            - containerPort: 10001
+              name: client
+            resources:
+              requests:
+                cpu: "4"
+                memory: "16Gi"
+            volumeMounts:
+            - mountPath: /home/ray/samples
+              name: code-sample
+          volumes:
+          - name: code-sample
+            configMap:
+              name: ray-job-code-sample
+              items:
+              - key: sample_code.py
+                path: sample_code.py
+          nodeSelector:
+            workload-type: ray-head
+            node-type: head
+          tolerations:
+          - key: "ray-head"
+            operator: "Equal"
+            value: "true"
+            effect: "NoSchedule"
+    
+    workerGroupSpecs:
+    - replicas: 0  # Start at 0, autoscaler will provision
+      minReplicas: 0
+      maxReplicas: 10
+      groupName: gpu-workers
+      rayStartParams:
+        num-gpus: "1"
+        object-store-memory: '4000000000'
+      template:
+        spec:
+          containers:
+          - name: ray-worker
+            image: rayproject/ray:2.46.0-py310-gpu
+            resources:
+              requests:
+                cpu: "8"
+                memory: "32Gi"
+              limits:
+                nvidia.com/gpu: "1"
+            env:
+            - name: RAY_BACKEND_LOG_LEVEL
+              value: "info"
+            - name: CUDA_VISIBLE_DEVICES
+              value: "0"
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: "all"
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: "compute,utility"
+          nodeSelector:
+            workload-type: ray-gpu
+            node-type: worker
+          tolerations:
+          - key: "nvidia.com/gpu"
+            operator: "Exists"
+            effect: "NoSchedule"
+          - key: "ray-workload"
+            operator: "Equal"
+            value: "true"
+            effect: "NoSchedule"
+          - key: "karpenter.sh/disruption"
+            operator: "Exists"
+            effect: "NoSchedule"
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ray-job-code-sample
+  namespace: ray
+data:
+  sample_code.py: |
+    import os
+    import time
+    import math
+    import random
+    import ray
+    import numpy as np
+
+    os.environ["RAY_DEDUP_LOGS"] = "0"
+    ray.init()
+
+    print(f"� Ray cluster resources: {ray.cluster_resources()}")
+    
+    start_time = time.time()
+
+    # Increased for 5+ minute runtime and fault tolerance demo
+    NUM_SAMPLING_TASKS = 20
+    NUM_SAMPLES_PER_TASK = 50_000_000  # 50M samples per task = 1B total
+    TOTAL_NUM_SAMPLES = NUM_SAMPLING_TASKS * NUM_SAMPLES_PER_TASK
+
+    @ray.remote(num_gpus=0.5, max_retries=3, retry_exceptions=True)
+    def sample_task_distribute_gpu(sample_size, task_id):
+        """GPU-accelerated Monte Carlo sampling with fault tolerance"""
+        node_id = ray.get_runtime_context().get_node_id()
+        
+        # GPU detection happens inside the worker (which has GPU drivers)
+        try:
+            import cupy as cp
+            if cp.cuda.is_available():
+                print(f"🎯 Task {task_id} using GPU on node {node_id}")
+                xp = cp
+                use_gpu = True
+                # Print GPU info
+                gpu_count = cp.cuda.runtime.getDeviceCount()
+                for i in range(gpu_count):
+                    props = cp.cuda.runtime.getDeviceProperties(i)
+                    print(f"   GPU {i}: {props['name'].decode()}")
+            else:
+                print(f"💻 Task {task_id} using CPU on node {node_id} (GPU not available)")
+                xp = np
+                use_gpu = False
+        except ImportError as e:
+            print(f"💻 Task {task_id} using CPU on node {node_id} (CuPy not available: {e})")
+            xp = np
+            use_gpu = False
+        except Exception as e:
+            print(f"💻 Task {task_id} using CPU on node {node_id} (GPU error: {e})")
+            xp = np
+            use_gpu = False
+        
+        # Generate random points in batches for memory efficiency
+        batch_size = 10_000_000  # 10M samples per batch
+        num_batches = sample_size // batch_size
+        remaining = sample_size % batch_size
+        
+        total_inside = 0
+        
+        for batch in range(num_batches):
+            # Generate random points
+            x = xp.random.uniform(-1, 1, batch_size)
+            y = xp.random.uniform(-1, 1, batch_size)
+            
+            # Check if points are inside unit circle
+            inside_circle = (x*x + y*y) <= 1
+            batch_inside = xp.sum(inside_circle)
+            
+            if use_gpu:
+                batch_inside = cp.asnumpy(batch_inside)
+            
+            total_inside += int(batch_inside)
+            
+            # Add some processing time to make the demo longer
+            time.sleep(0.1)
+        
+        # Handle remaining samples
+        if remaining > 0:
+            x = xp.random.uniform(-1, 1, remaining)
+            y = xp.random.uniform(-1, 1, remaining)
+            inside_circle = (x*x + y*y) <= 1
+            batch_inside = xp.sum(inside_circle)
+            
+            if use_gpu:
+                batch_inside = cp.asnumpy(batch_inside)
+            
+            total_inside += int(batch_inside)
+        
+        compute_type = "GPU" if use_gpu else "CPU"
+        print(f"✅ Task {task_id} ({compute_type}): {total_inside:,} samples inside circle")
+        return total_inside
+
+    def run_distributed(sample_size):
+        print(f"🚀 Launching {NUM_SAMPLING_TASKS} Ray tasks...")
+        futures = [sample_task_distribute_gpu.remote(sample_size, i+1) for i in range(NUM_SAMPLING_TASKS)]
+        
+        print("⏳ Waiting for tasks to complete (this will take 5+ minutes for fault tolerance demo)...")
+        print("💡 During this time, you can trigger spot interruptions to test Ray's fault tolerance!")
+        
+        results = ray.get(futures)
+        return results
+
+    def calculate_pi(results):
+        total_num_inside = sum(results)
+        pi = (total_num_inside * 4) / TOTAL_NUM_SAMPLES
+        return pi
+
+    print("🎯 GPU-Accelerated Monte Carlo Pi Estimation with Fault Tolerance")
+    print("=" * 70)
+    print(f"📊 Total samples: {TOTAL_NUM_SAMPLES:,} ({TOTAL_NUM_SAMPLES/1e9:.1f}B)")
+    print(f"🔄 Ray tasks: {NUM_SAMPLING_TASKS}")
+    print(f"📦 Samples per task: {NUM_SAMPLES_PER_TASK:,}")
+    print(f"⚡ GPU detection: Will be done on worker nodes")
+    print("=" * 70)
+    print()
+
+    results = run_distributed(NUM_SAMPLES_PER_TASK)
+    pi = calculate_pi(results)
+    elapsed_time = time.time() - start_time
+
+    print()
+    print("🎉 Results:")
+    print("=" * 50)
+    print(f"📊 Total samples processed: {TOTAL_NUM_SAMPLES:,}")
+    print(f"🎯 Estimated π: {pi:.8f}")
+    print(f"📐 Actual π: {math.pi:.8f}")
+    print(f"❌ Error: {abs(pi - math.pi):.8f}")
+    print(f"⏱️  Total time: {elapsed_time:.2f} seconds")
+    print(f"� Samples per second: {TOTAL_NUM_SAMPLES/elapsed_time:,.0f}")
+    print("=" * 50)
+    print()
+    print("✅ Ray fault-tolerant GPU demo completed successfully!")
+    
+    # Show cluster utilization
+    print(f"🖥️  Ray cluster nodes used: {len(ray.nodes())}")
+    print(f"📊 Final cluster resources: {ray.cluster_resources()}")

@@ -1,0 +1,62 @@
+# EC2NodeClass for Karpenter OSS with Bottlerocket and EBS snapshot image caching
+# Uses pre-cached Ray images for faster container startup
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: ray-bottlerocket-nodeclass
+spec:
+  # Use Bottlerocket AMI
+  amiSelectorTerms:
+  - alias: bottlerocket@latest
+  
+  # IAM role for Karpenter OSS (will be set by setup script)
+  role: "karpenter-blueprints"
+  
+  # Security groups and subnets (discovered by tags - best practice)
+  securityGroupSelectorTerms:
+  - tags:
+        karpenter.sh/discovery: "karpenter-blueprints"
+  subnetSelectorTerms:
+  - tags:
+        karpenter.sh/discovery: "karpenter-blueprints"
+  
+  # Bottlerocket-specific configuration
+  userData: |
+    [settings.kubernetes]
+    cluster-name = "karpenter-blueprints"
+    
+  # EBS configuration with pre-cached Ray images snapshot
+  blockDeviceMappings:
+  # Root volume - increased size for large container images
+  - deviceName: /dev/xvda
+    ebs:
+      volumeSize: 50Gi  # Increased from 20Gi to accommodate large Ray GPU images
+      volumeType: gp3
+      encrypted: true
+      deleteOnTermination: true
+  # Data volume with pre-cached images
+  - deviceName: /dev/xvdb
+    ebs:
+      volumeSize: 100Gi
+      volumeType: gp3
+      iops: 3000
+      throughput: 125
+      encrypted: true
+      deleteOnTermination: true
+      # Use snapshot with pre-cached Ray images
+      snapshotID: "snap-04e194404ef5d02d6"
+  
+  # Instance metadata service configuration
+  metadataOptions:
+    httpEndpoint: enabled
+    httpProtocolIPv6: disabled
+    httpPutResponseHopLimit: 2
+    httpTokens: required
+  
+  # Tags for cost tracking and management
+  tags:
+    Name: "ray-karpenter-oss-node-cached"
+    Environment: "demo"
+    Application: "ray-portfolio-analysis"
+    ManagedBy: "karpenter-oss"
+    ImageCache: "enabled"

@@ -1,0 +1,125 @@
+# Separate NodePool for Ray head nodes (no spot, no consolidation)
+# Following Ray best practice: dedicated head node pool for stability
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: ray-head-pool
+spec:
+  template:
+    metadata:
+      labels:
+        workload-type: ray-head
+        node-type: head
+    spec:
+      requirements:
+      - key: karpenter.sh/capacity-type
+        operator: In
+        values: ["on-demand"]
+      - key: kubernetes.io/arch
+        operator: In
+        values: ["amd64","arm64"]
+      - key: eks.amazonaws.com/instance-category
+        operator: In
+        values: ["c", "m", "r"]
+      - key: eks.amazonaws.com/instance-generation
+        operator: Gt
+        values: ["5"]
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: default
+      taints:
+      - key: ray-head
+        value: "true"
+        effect: NoSchedule
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 0s
+  limits:
+    cpu: "100"
+    memory: "400Gi"
+---
+# NodePool for GPU worker nodes - default for Ray workloads
+# Optimized for fault-tolerant distributed training/inference
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: ray-gpu-workers
+spec:
+  template:
+    metadata:
+      labels:
+        workload-type: ray-gpu
+        node-type: worker
+    spec:
+      requirements:
+      - key: karpenter.sh/capacity-type
+        operator: In
+        values: ["spot","on-demand"]
+      - key: kubernetes.io/arch
+        operator: In
+        values: ["amd64"]
+      - key: eks.amazonaws.com/instance-category
+        operator: In
+        values: ["g", "p"]
+      - key: eks.amazonaws.com/instance-generation
+        operator: Gt
+        values: ["3"]
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: default
+      taints:
+      - key: nvidia.com/gpu
+        value: "true"
+        effect: NoSchedule
+      - key: ray-workload
+        value: "true"
+        effect: NoSchedule
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 30s
+  limits:
+    cpu: "2000"
+    memory: "8000Gi"
+    nvidia.com/gpu: "50"
+---
+# CPU-only worker pool for non-GPU tasks
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: ray-cpu-workers
+spec:
+  template:
+    metadata:
+      labels:
+        workload-type: ray-cpu
+        node-type: worker
+    spec:
+      requirements:
+      - key: karpenter.sh/capacity-type
+        operator: In
+        values: ["spot", "on-demand"]
+      - key: kubernetes.io/arch
+        operator: In
+        values: ["amd64","arm64"]
+      - key: eks.amazonaws.com/instance-category
+        operator: In
+        values: ["c", "m", "r"]
+      - key: eks.amazonaws.com/instance-generation
+        operator: Gt
+        values: ["5"]
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: default
+      taints:
+      - key: ray-workload
+        value: "true"
+        effect: NoSchedule
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 30s
+  limits:
+    cpu: "1000"
+    memory: "4000Gi"
